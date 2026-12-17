@@ -878,3 +878,124 @@ def test_supermimic_lunar_workflow_end_to_end():
     )
     assert init_batch.state.shape == (batch_size, dim_state)
     assert init_batch.is_real.all()
+
+
+def test_first_fields_and_unfiltered_fast_path(tmp_path):
+    """first_fields symmetry with last_fields + O(batch_size) unfiltered fast path (empty streams, wrapped rings, n-step)."""
+
+    buf = StreamReplayBuffer(
+        folder = None,
+        num_streams = 3,
+        capacity = 6,
+        fields = dict(
+            state = ('float', 2),
+            action = ('float', 1),
+            reward = 'float',
+            next_state = ('float', 2),
+            done = 'float',
+        ),
+    )
+
+    # stream 0: 4-step episode (0..3) + 5-step wrapped episode (4..8)
+    for t in range(4):
+        buf.store_step(0, end_episode = (t == 3), state = [0., float(t)], action = [float(t)], reward = float(t + 1), next_state = [0., float(t + 1)], done = float(t == 3))
+    for t in range(5):
+        buf.store_step(0, end_episode = (t == 4), state = [10., float(t)], action = [float(10 + t)], reward = float(t + 1), next_state = [10., float(t + 1)], done = float(t == 4))
+
+    # stream 1 intentionally left empty (tests empty-stream skipping in fast path)
+    # stream 2: 3-step in-flight episode
+    for t in range(3):
+        buf.store_step(2, state = [20., float(t)], action = [float(20 + t)], reward = 2.0, next_state = [20., float(t + 1)], done = 0.0)
+
+    # first_fields without horizon raises
+    with pytest.raises(ValueError, match = 'first_fields'):
+        buf.sample(4, first_fields = ('state',))
+
+    batch = buf.sample(
+        128,
+        horizon = 4,
+        strict_horizon = False,
+        first_fields = ('state',),
+        fields = ('action', 'reward'),
+        last_fields = ('next_state', 'done'),
+        return_indices = True,
+        to_named_tuple = True,
+    )
+
+    assert batch.first_state.shape == (128, 2)
+    assert batch.action.shape == (128, 4, 1)
+    assert batch.reward.shape == (128, 4)
+    assert batch.last_next_state.shape == (128, 2)
+    assert batch.last_done.shape == (128,)
+    assert batch.lens.shape == (128,)
+    assert batch.indices.shape == (128, 2)
+
+    # never samples empty stream 1
+    assert (batch.indices[:, 0] != 1).all()
+
+    # verify exact n-step endpoint consistency: last_next_state[:, 1] == first_state[:, 1] + lens
+    assert torch.allclose(batch.last_next_state[:, 0], batch.first_state[:, 0])
+    assert torch.allclose(batch.last_next_state[:, 1], batch.first_state[:, 1] + batch.lens.float())
+
+    # to_named_tuple auto-infers first_state and last_done without explicit fields
+    nt_batch = buf.sample(
+        16,
+        horizon = 3,
+        strict_horizon = False,
+        to_named_tuple = ('first_state', 'reward', 'last_done', '_lens'),
+    )
+    assert nt_batch.first_state.shape == (16, 2)
+    assert nt_batch.reward.shape == (16, 3)
+    assert nt_batch.last_done.shape == (16,)
+    assert nt_batch.lens.shape == (16,)
+
+    # StreamReplayDataset / dataloader parity with first_fields
+    dl = buf.dataloader(
+        batch_size = 4,
+        horizon = 3,
+        strict_horizon = False,
+        first_fields = ('state',),
+        fields = ('reward',),
+        last_fields = ('next_state',),
+        to_named_tuple = True,
+    )
+    dl_batch = next(iter(dl))
+    assert dl_batch.first_state.shape[1:] == (2,)
+    assert dl_batch.reward.shape[1:] == (3,)
+    assert dl_batch.last_next_state.shape[1:] == (2,)
+
+    # ReplayBuffer.sample & ReplayDatasetWindow parity with first_fields
+    rb = ReplayBuffer(
+        tmp_path / 'rb_first_fields',
+        max_episodes = 2,
+        max_timesteps = 5,
+        fields = dict(state = ('float', 2), reward = 'float', next_state = ('float', 2)),
+    )
+    with rb.one_episode():
+        for t in range(5):
+            rb.store(state = [1., float(t)], reward = float(t), next_state = [1., float(t + 1)])
+
+    rb_batch = rb.sample(
+        16,
+        horizon = 3,
+        strict_horizon = False,
+        first_fields = ('state',),
+        fields = ('reward',),
+        last_fields = ('next_state',),
+        to_named_tuple = True,
+    )
+    assert rb_batch.first_state.shape == (16, 2)
+    assert torch.allclose(rb_batch.last_next_state[:, 1], rb_batch.first_state[:, 1] + rb_batch.lens.float())
+
+    rb_dl = rb.dataloader(
+        batch_size = 5,
+        horizon = 3,
+        strict_horizon = False,
+        first_fields = ('state',),
+        fields = ('reward',),
+        last_fields = ('next_state',),
+        to_named_tuple = True,
+    )
+    rb_dl_batch = next(iter(rb_dl))
+    assert rb_dl_batch.first_state.shape == (5, 2)
+    assert torch.allclose(rb_dl_batch.last_next_state[:, 1], rb_dl_batch.first_state[:, 1] + rb_dl_batch.lens.float())

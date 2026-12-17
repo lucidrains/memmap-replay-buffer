@@ -53,6 +53,7 @@ class StreamReplayDataset(Dataset):
         horizon: int | None = None,
         strict_horizon: bool = True,
         fields: tuple[str, ...] | None = None,
+        first_fields: tuple[str, ...] | None = None,
         last_fields: tuple[str, ...] | None = None,
         fieldname_map: dict[str, str] | None = None,
         return_indices: bool = False,
@@ -66,6 +67,9 @@ class StreamReplayDataset(Dataset):
         if exists(horizon) and horizon < 1:
             raise ValueError(f'horizon must be >= 1, got {horizon}')
 
+        if exists(first_fields) and not exists(horizon):
+            raise ValueError('first_fields is only supported when horizon is specified')
+
         if exists(last_fields) and not exists(horizon):
             raise ValueError('last_fields is only supported when horizon is specified')
 
@@ -73,6 +77,7 @@ class StreamReplayDataset(Dataset):
         self.horizon = horizon
         self.strict_horizon = strict_horizon
         self.fields = default(fields, tuple(replay_buffer.fieldnames))
+        self.first_fields = default(first_fields, ())
         self.last_fields = default(last_fields, ())
         self.fieldname_map = default(fieldname_map, dict())
         self.return_indices = return_indices
@@ -80,6 +85,10 @@ class StreamReplayDataset(Dataset):
         for name in self.fields:
             if name not in replay_buffer.fieldnames:
                 raise ValueError(f'invalid field `{name}` - must be one of {replay_buffer.fieldnames}')
+
+        for name in self.first_fields:
+            if name not in replay_buffer.fieldnames:
+                raise ValueError(f'invalid first_field `{name}` - must be one of {replay_buffer.fieldnames}')
 
         for name in self.last_fields:
             if name not in replay_buffer.fieldnames:
@@ -133,6 +142,9 @@ class StreamReplayDataset(Dataset):
                 if exists(valid_pos):
                     arr[~valid_pos] = 0
                 data[self.out_name(name)] = from_numpy(arr)
+
+            for name in self.first_fields:
+                data[self.out_name(f'first_{name}')] = from_numpy(np.asarray(rb.data[name][s, t]).copy())
 
             last_t = (t + actual_len - 1) % cap
             for name in self.last_fields:
@@ -900,6 +912,7 @@ class StreamReplayBuffer:
         timestep_level: bool | None = None,
         strict_horizon: bool = True,
         fields: tuple[str, ...] | None = None,
+        first_fields: tuple[str, ...] | None = None,
         last_fields: tuple[str, ...] | None = None,
         filter_fields: dict | None = None,
         where: Callable | Tensor | None = None,
@@ -917,7 +930,7 @@ class StreamReplayBuffer:
         to_named_tuple: bool | tuple[str, ...] | None = None,
         device: torch.device | str | None = None,
     ):
-        validate_sample_args(batch_size, horizon, timestep_level, last_fields, return_mask)
+        validate_sample_args(batch_size, horizon, timestep_level, last_fields, return_mask, first_fields = first_fields)
 
         if self.active_length == 0:
             if allow_empty:
@@ -926,10 +939,11 @@ class StreamReplayBuffer:
 
         fieldname_map = default(fieldname_map, dict())
 
-        sample_fields, sample_last_fields, _, return_mask, return_indices = resolve_sample_fields(
+        sample_fields, sample_first_fields, sample_last_fields, _, return_mask, return_indices = resolve_sample_fields(
             self.fieldnames,
             horizon = horizon,
             fields = fields,
+            first_fields = first_fields,
             last_fields = last_fields,
             fieldname_map = fieldname_map,
             to_named_tuple = to_named_tuple,
@@ -937,43 +951,76 @@ class StreamReplayBuffer:
             return_indices = return_indices,
         )
 
-        base_mask, ep_ids, valid_slots, stream_age = self._valid_mask_with_context(
-            horizon = horizon,
-            strict_horizon = strict_horizon,
-            filter_fields = filter_fields,
-            where = where,
-            window_filter_mode = window_filter_mode,
-            min_age = min_age,
-            max_age = max_age,
-            age_mode = age_mode,
-            fallback_on_empty = fallback_on_empty,
-            need_context = exists(mixture),
+        # fast O(batch_size) path when sampling uniformly across all valid slots without filters
+
+        unfiltered = (
+            not exists(filter_fields)
+            and not exists(where)
+            and not exists(min_age)
+            and not exists(max_age)
+            and not exists(mixture)
+            and replacement
+            and (not exists(horizon) or not strict_horizon)
         )
 
-        if not base_mask.any():
-            if allow_empty:
-                return None
-            raise ValueError('no valid samples matched the query')
+        if unfiltered:
+            counts = np.minimum(self._write_counts, self.capacity)
+            total = int(counts.sum())
 
-        if exists(mixture):
-            stream_indices_t, time_indices_t = self._sample_mixture(
-                mixture,
-                batch_size,
-                base_mask,
-                ep_ids,
-                valid_slots,
-                stream_age,
-                horizon,
-                strict_horizon,
-                window_filter_mode,
-                age_mode,
-                replacement,
-            )
+            if total == 0:
+                if allow_empty:
+                    return None
+                raise ValueError('no valid samples matched the query')
+
+            flat_idx = torch.randint(0, total, (batch_size,)).numpy()
+            cum_counts = np.cumsum(counts)
+            stream_np = np.searchsorted(cum_counts, flat_idx, side = 'right')
+            stream_starts = np.empty_like(cum_counts)
+            stream_starts[0] = 0
+            stream_starts[1:] = cum_counts[:-1]
+            time_np = flat_idx - stream_starts[stream_np]
+
+            if return_indices:
+                stream_indices_t = from_numpy(stream_np)
+                time_indices_t = from_numpy(time_np)
         else:
-            stream_indices_t, time_indices_t = select_indices_from_mask(base_mask, batch_size, replacement = replacement)
+            base_mask, ep_ids, valid_slots, stream_age = self._valid_mask_with_context(
+                horizon = horizon,
+                strict_horizon = strict_horizon,
+                filter_fields = filter_fields,
+                where = where,
+                window_filter_mode = window_filter_mode,
+                min_age = min_age,
+                max_age = max_age,
+                age_mode = age_mode,
+                fallback_on_empty = fallback_on_empty,
+                need_context = exists(mixture),
+            )
 
-        stream_np = stream_indices_t.numpy()
-        time_np = time_indices_t.numpy()
+            if not base_mask.any():
+                if allow_empty:
+                    return None
+                raise ValueError('no valid samples matched the query')
+
+            if exists(mixture):
+                stream_indices_t, time_indices_t = self._sample_mixture(
+                    mixture,
+                    batch_size,
+                    base_mask,
+                    ep_ids,
+                    valid_slots,
+                    stream_age,
+                    horizon,
+                    strict_horizon,
+                    window_filter_mode,
+                    age_mode,
+                    replacement,
+                )
+            else:
+                stream_indices_t, time_indices_t = select_indices_from_mask(base_mask, batch_size, replacement = replacement)
+
+            stream_np = stream_indices_t.numpy()
+            time_np = time_indices_t.numpy()
 
         def out_name(name):
             return fieldname_map.get(name, name)
@@ -1002,6 +1049,10 @@ class StreamReplayBuffer:
                     gathered = gathered.copy()
                     gathered[~valid_pos] = 0
                 batch[out_name(name)] = from_numpy(gathered)
+
+            for name in sample_first_fields:
+                gathered = np.asarray(self.data[name][stream_np, time_np])
+                batch[out_name(f'first_{name}')] = from_numpy(gathered)
 
             last_times_np = (time_np + actual_lens_np - 1) % self.capacity
 
@@ -1084,6 +1135,7 @@ class StreamReplayBuffer:
         horizon: int | None = None,
         strict_horizon: bool = True,
         fields: tuple[str, ...] | None = None,
+        first_fields: tuple[str, ...] | None = None,
         last_fields: tuple[str, ...] | None = None,
         filter_fields: dict | None = None,
         where: Callable | Tensor | None = None,
@@ -1102,6 +1154,7 @@ class StreamReplayBuffer:
             horizon = horizon,
             strict_horizon = strict_horizon,
             fields = fields,
+            first_fields = first_fields,
             last_fields = last_fields,
             fieldname_map = fieldname_map,
             return_indices = return_indices,
@@ -1121,6 +1174,7 @@ class StreamReplayBuffer:
         strict_horizon: bool = True,
         dataset: Dataset | None = None,
         fields: tuple[str, ...] | None = None,
+        first_fields: tuple[str, ...] | None = None,
         last_fields: tuple[str, ...] | None = None,
         filter_fields: dict | None = None,
         where: Callable | Tensor | None = None,
@@ -1150,6 +1204,7 @@ class StreamReplayBuffer:
                 horizon = horizon,
                 strict_horizon = strict_horizon,
                 fields = fields,
+                first_fields = first_fields,
                 last_fields = last_fields,
                 filter_fields = filter_fields,
                 where = where,

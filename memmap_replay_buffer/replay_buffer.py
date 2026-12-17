@@ -264,7 +264,8 @@ def validate_sample_args(
     horizon: int | None,
     timestep_level: bool | None,
     last_fields: tuple[str, ...] | None,
-    return_mask: bool
+    return_mask: bool,
+    first_fields: tuple[str, ...] | None = None
 ):
     if batch_size <= 0:
         raise ValueError(f'batch_size must be positive, got {batch_size}')
@@ -274,6 +275,9 @@ def validate_sample_args(
 
     if exists(horizon) and horizon < 1:
         raise ValueError(f'horizon must be >= 1, got {horizon}')
+
+    if exists(first_fields) and not exists(horizon):
+        raise ValueError('first_fields is only supported when horizon is specified')
 
     if exists(last_fields) and not exists(horizon):
         raise ValueError('last_fields is only supported when horizon is specified')
@@ -291,11 +295,13 @@ def resolve_sample_fields(
     return_mask: bool,
     return_indices: bool,
     user_meta_names: tuple[str, ...] = (),
-    include_metadata: bool = False
+    include_metadata: bool = False,
+    first_fields: tuple[str, ...] | None = None
 ):
     if isinstance(to_named_tuple, tuple) and not exists(fields):
         inv_map = {v: k for k, v in fieldname_map.items()}
         needed_fields = []
+        needed_first = list(default(first_fields, ()))
         needed_last = list(default(last_fields, ()))
         needed_meta = []
 
@@ -304,6 +310,10 @@ def resolve_sample_fields(
 
             if orig in all_fieldnames and orig not in needed_fields:
                 needed_fields.append(orig)
+            elif exists(horizon) and orig.startswith('first_') and orig[6:] in all_fieldnames:
+                base = orig[6:]
+                if base not in needed_first:
+                    needed_first.append(base)
             elif exists(horizon) and orig.startswith('last_') and orig[5:] in all_fieldnames:
                 base = orig[5:]
                 if base not in needed_last:
@@ -316,10 +326,12 @@ def resolve_sample_fields(
                 return_indices = True
 
         sample_fields = tuple(needed_fields)
+        sample_first_fields = tuple(needed_first)
         sample_last_fields = tuple(needed_last)
         sample_meta_fields = tuple(needed_meta) if include_metadata else ()
     else:
         sample_fields = default(fields, tuple(all_fieldnames))
+        sample_first_fields = default(first_fields, ())
         sample_last_fields = default(last_fields, ())
         sample_meta_fields = user_meta_names if include_metadata else ()
 
@@ -327,11 +339,15 @@ def resolve_sample_fields(
         if name not in all_fieldnames:
             raise ValueError(f'invalid field `{name}` - must be one of {all_fieldnames}')
 
+    for name in sample_first_fields:
+        if name not in all_fieldnames:
+            raise ValueError(f'invalid first_field `{name}` - must be one of {all_fieldnames}')
+
     for name in sample_last_fields:
         if name not in all_fieldnames:
             raise ValueError(f'invalid last_field `{name}` - must be one of {all_fieldnames}')
 
-    return sample_fields, sample_last_fields, sample_meta_fields, return_mask, return_indices
+    return sample_fields, sample_first_fields, sample_last_fields, sample_meta_fields, return_mask, return_indices
 
 def format_batch(
     batch: dict[str, Tensor],
@@ -784,6 +800,7 @@ class ReplayDatasetWindow(ReplayDatasetBase):
         horizon: int,
         strict_horizon: bool = True,
         fields: tuple[str, ...] | None = None,
+        first_fields: tuple[str, ...] | None = None,
         last_fields: tuple[str, ...] | None = None,
         fieldname_map: dict[str, str] | None = None,
         return_indices: bool = False,
@@ -813,8 +830,13 @@ class ReplayDatasetWindow(ReplayDatasetBase):
 
         self.horizon = horizon
         self.strict_horizon = strict_horizon
+        self.first_fields = default(first_fields, ())
         self.last_fields = default(last_fields, ())
         self.return_indices = return_indices
+
+        for field in self.first_fields:
+            if field not in self.replay_buffer.fieldnames:
+                raise ValueError(f'invalid first_field `{field}` - must be one of {self.replay_buffer.fieldnames}')
 
         for field in self.last_fields:
             if field not in self.replay_buffer.fieldnames:
@@ -853,6 +875,10 @@ class ReplayDatasetWindow(ReplayDatasetBase):
             if not self.strict_horizon:
                 seq = pad_right_at_dim_to(seq, self.horizon)
             data[self.out_name(field)] = seq
+
+        for field in self.first_fields:
+            name = self.out_name(f'first_{field}')
+            data[name] = from_numpy(self.replay_buffer.data[field][ep, t].copy())
 
         for field in self.last_fields:
             name = self.out_name(f'last_{field}')
@@ -1749,6 +1775,7 @@ class ReplayBufferBase:
         timestep_level: bool | None = None,
         strict_horizon: bool = True,
         fields: tuple[str, ...] | None = None,
+        first_fields: tuple[str, ...] | None = None,
         last_fields: tuple[str, ...] | None = None,
         include_metadata: bool = True,
         filter_meta: dict | None = None,
@@ -1767,7 +1794,7 @@ class ReplayBufferBase:
         to_named_tuple: bool | tuple[str, ...] | None = None,
         device: torch.device | str | None = None
     ):
-        validate_sample_args(batch_size, horizon, timestep_level, last_fields, return_mask)
+        validate_sample_args(batch_size, horizon, timestep_level, last_fields, return_mask, first_fields = first_fields)
 
         self._sync_episode_len()
 
@@ -1779,10 +1806,11 @@ class ReplayBufferBase:
         fieldname_map = default(fieldname_map, dict())
         user_meta_names = tuple(sorted(self.meta_fieldnames - self.internal_meta_fieldnames))
 
-        sample_fields, sample_last_fields, sample_meta_fields, return_mask, return_indices = resolve_sample_fields(
+        sample_fields, sample_first_fields, sample_last_fields, sample_meta_fields, return_mask, return_indices = resolve_sample_fields(
             self.fieldnames,
             horizon = horizon,
             fields = fields,
+            first_fields = first_fields,
             last_fields = last_fields,
             fieldname_map = fieldname_map,
             to_named_tuple = to_named_tuple,
@@ -1860,6 +1888,10 @@ class ReplayBufferBase:
                     gathered = gathered.copy()
                     gathered[~valid_pos] = 0
                 batch[out_name(name)] = from_numpy(gathered)
+
+            for name in sample_first_fields:
+                gathered = self._gather_timesteps(self.data[name], ep_indices_np, time_indices_np)
+                batch[out_name(f'first_{name}')] = from_numpy(gathered)
 
             last_times_np = time_indices_np + actual_lens_np - 1
 
@@ -1957,6 +1989,7 @@ class ReplayBufferBase:
         current_fields: tuple[str, ...] | None = None,
         next_fields: tuple[str, ...] | None = None,
         sequence_fields: tuple[str, ...] | None = None,
+        first_fields: tuple[str, ...] | None = None,
         last_fields: tuple[str, ...] | None = None,
         timestep_level = False,
         filter_meta: dict | None = None,
@@ -2003,6 +2036,7 @@ class ReplayBufferBase:
                 horizon = horizon,
                 strict_horizon = strict_horizon,
                 fields = fields,
+                first_fields = first_fields,
                 last_fields = last_fields,
                 filter_meta = filter_meta,
                 filter_fields = filter_fields,
@@ -2050,6 +2084,7 @@ class ReplayBufferBase:
         current_fields: tuple[str, ...] | None = None,
         next_fields: tuple[str, ...] | None = None,
         sequence_fields: tuple[str, ...] | None = None,
+        first_fields: tuple[str, ...] | None = None,
         last_fields: tuple[str, ...] | None = None,
         filter_meta: dict | None = None,
         filter_fields: dict | None = None,
@@ -2098,6 +2133,7 @@ class ReplayBufferBase:
                 current_fields = current_fields,
                 next_fields = next_fields,
                 sequence_fields = sequence_fields,
+                first_fields = first_fields,
                 last_fields = last_fields,
                 timestep_level = timestep_level,
                 return_indices = return_indices,

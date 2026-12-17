@@ -199,7 +199,7 @@ dataloader = buffer.dataloader(
 
 For vectorized off-policy or model-based RL where environments reset asynchronously and in-flight episodes must be sampled immediately, `StreamReplayBuffer` stores transitions in a `(num_streams, capacity)` circular ring (either disk-backed memmaps or in-memory with `folder = None`) with automatic monotonic `episode_id` and transition-age tracking.
 
-Both `StreamReplayBuffer` and `ReplayBuffer` support direct vectorized `sample(...)` (without `DataLoader` rebuild overhead), strict window-uniform contiguous sequences (`horizon`, `last_fields`), callable predicates in `filter_fields` / `filter_meta` / `where`, age bounds (`min_age` / `max_age`), stratified `mixture` sampling, and chunked masked `field_stats(...)`.
+Both `StreamReplayBuffer` and `ReplayBuffer` support direct vectorized `sample(...)` (without `DataLoader` rebuild overhead), strict or episode-bounded contiguous sequences (`horizon`, `strict_horizon`, `first_fields`, `last_fields`), callable predicates in `filter_fields` / `filter_meta` / `where`, age bounds (`min_age` / `max_age`), stratified `mixture` sampling, and chunked masked `field_stats(...)`.
 
 ```python
 from memmap_replay_buffer import StreamReplayBuffer
